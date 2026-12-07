@@ -1,0 +1,121 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build Release APK
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-
+
+      - name: Generate mipmap icons
+        run: |
+          pip install Pillow -q
+          python3 gen_icon.py icon.jpg
+
+      - name: Install Gradle & regenerate wrapper
+        run: |
+          GRADLE_VERSION="8.4"
+          wget -q "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" -O /tmp/gradle.zip
+          unzip -q /tmp/gradle.zip -d /tmp/gradle-dist
+          GRADLE_BIN="/tmp/gradle-dist/gradle-${GRADLE_VERSION}/bin/gradle"
+          chmod +x "$GRADLE_BIN"
+          "$GRADLE_BIN" wrapper --gradle-version "$GRADLE_VERSION" --distribution-type bin
+          chmod +x gradlew
+
+      - name: Build Release APK
+        run: ./gradlew assembleRelease
+
+      - name: Setup keystore
+        run: |
+          if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
+            echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > release.keystore
+            echo "KEYSTORE_PATH=release.keystore" >> $GITHUB_ENV
+            echo "KEYSTORE_ALIAS=${{ secrets.KEY_ALIAS }}" >> $GITHUB_ENV
+            echo "KEYSTORE_PASS=${{ secrets.KEYSTORE_PASSWORD }}" >> $GITHUB_ENV
+            echo "KEY_PASS=${{ secrets.KEY_PASSWORD }}" >> $GITHUB_ENV
+            echo "USE_RELEASE_KEY=true" >> $GITHUB_ENV
+          else
+            keytool -genkeypair \
+              -alias azazelcrash \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 36500 \
+              -keystore release.keystore \
+              -storepass azazelcrash123 \
+              -keypass azazelcrash123 \
+              -dname "CN=AzazelCrash,O=Ryuichi,C=ID"
+            echo "KEYSTORE_PATH=release.keystore" >> $GITHUB_ENV
+            echo "KEYSTORE_ALIAS=azazelcrash" >> $GITHUB_ENV
+            echo "KEYSTORE_PASS=azazelcrash123" >> $GITHUB_ENV
+            echo "KEY_PASS=azazelcrash123" >> $GITHUB_ENV
+            echo "USE_RELEASE_KEY=false" >> $GITHUB_ENV
+          fi
+
+      - name: Read app name
+        id: appname
+        run: |
+          APP_NAME=$(grep 'android:label=' app/src/main/AndroidManifest.xml | sed 's/.*android:label="//;s/".*//' | head -1)
+          if [ -z "$APP_NAME" ]; then APP_NAME="app"; fi
+          SAFE_NAME=$(echo "$APP_NAME" | tr ' ' '_' | tr -cd '[:alnum:]_-')
+          echo "name=$SAFE_NAME" >> $GITHUB_OUTPUT
+
+      - name: Sign APK
+        run: |
+          APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" | head -1)
+          APKSIGNER=$(find $ANDROID_HOME/build-tools -name "apksigner" | sort -V | tail -1)
+          "$APKSIGNER" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-key-alias "$KEYSTORE_ALIAS" \
+            --ks-pass pass:"$KEYSTORE_PASS" \
+            --key-pass pass:"$KEY_PASS" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "${{ steps.appname.outputs.name }}.apk" \
+            "$APK_PATH"
+
+      - name: Create GitHub Release
+        id: create_release
+        uses: actions/create-release@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: build-1
+          release_name: build-1
+          draft: false
+          prerelease: false
+
+      - name: Upload APK to Release
+        uses: actions/upload-release-asset@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          upload_url: ${{ steps.create_release.outputs.upload_url }}
+          asset_path: ${{ steps.appname.outputs.name }}.apk
+          asset_name: ${{ steps.appname.outputs.name }}.apk
+          asset_content_type: application/vnd.android.package-archive
